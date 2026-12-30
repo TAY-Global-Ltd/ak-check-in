@@ -1,4 +1,5 @@
 import json
+import pickle
 import settings
 from lib.kms_utils import get_secret
 import kydb
@@ -149,6 +150,62 @@ class Handler:
             Payload=payload,
         )
         return json.loads(json.loads(res["Payload"].read())["body"])
+
+    def _signed_ups_between(self, start_dt: date, end_dt: date) -> dict:
+        """``{event_id: sign-ups}`` of every class of the range in one call.
+        Empty when ak-class-timetable cannot answer (an older deploy): the
+        caller then asks class by class."""
+        try:
+            res = boto3.client("lambda").invoke(
+                FunctionName=AK_CLASS_TIMETABLE_LAMBDA_MAP[self.stage],
+                InvocationType="RequestResponse",
+                Payload=json.dumps(
+                    {
+                        "stage": self.stage,
+                        "method": "signups_for_classes",
+                        "kwargs": {"start_date": str(start_dt), "end_date": str(end_dt)},
+                        "user_id": "demo-user@artillerykai.co.uk",
+                    }
+                ).encode(),
+            )
+            answer = json.loads(res["Payload"].read())
+            if answer["statusCode"] != 200:
+                raise ValueError(f"status {answer['statusCode']}")
+            signups = json.loads(answer["body"])
+            if not isinstance(signups, dict):
+                raise ValueError("not a dict")
+            return signups
+        except Exception as e:
+            logger.warning("No bulk sign-ups (%s), reading class by class", e)
+            return {}
+
+    def _read_users(self, user_ids) -> dict:
+        """``{user_id: user}``, 100 per DynamoDB call; a user the batch does
+        not return is read alone (and raises ``KeyError`` when missing)."""
+        users = {}
+        paths = {f"/users/{user_id}": user_id for user_id in user_ids}
+        table = getattr(self.db, "table", None)
+        if table is not None:
+            keys = {self.db._get_full_path(path): paths[path] for path in paths}
+            ordered = list(keys)
+            try:
+                for i in range(0, len(ordered), 100):
+                    chunk = [{"path": key} for key in ordered[i : i + 100]]
+                    answer = table.meta.client.batch_get_item(
+                        RequestItems={table.name: {"Keys": chunk}}
+                    )
+                    for item in answer["Responses"].get(table.name, []):
+                        contents = item["contents"]
+                        value = pickle.loads(getattr(contents, "value", contents))
+                        if self.db.is_data_dbobj(value):
+                            value = self.db.read_dbobj(value)
+                        users[keys[item["path"]]] = value
+            except Exception as e:  # slower, never wrong
+                logger.warning("User batch failed (%s), reading one by one", e)
+        for path, user_id in paths.items():
+            if user_id not in users:
+                users[user_id] = self.db[path]
+        return users
 
     def _today(self):
         return datetime.now(TIME_ZONE).date()
@@ -326,19 +383,14 @@ class Handler:
     def _get_participants(self, start_dt: date, end_dt: date):
         events = self._get_events(start_dt, end_dt)
         stars = self._get_stars()
+        bulk = self._signed_ups_between(start_dt, end_dt) if events else {}
 
-        res = []
-
+        classes = []
         for event in events:
-            users = {}
             event_id = event["id"]
-            signups = self._signed_ups(event_id)
-
-            for su in signups:
-                u = self.db["/users/" + su["email"]]
-                pid = su["participant_id"]
-                key = f"{u.email()}!{pid}" if pid >= 0 else u.email()
-                users[key] = (u, pid, "signedup")
+            signups = bulk.get(event_id)
+            if signups is None:
+                signups = self._signed_ups(event_id)
 
             start_dt_val = event["start_dt"]
             dt = (
@@ -346,9 +398,25 @@ class Handler:
                 if isinstance(start_dt_val, str)
                 else start_dt_val.date()
             )
-            folder = self._checkin_folder(event_id, dt)
+            checked_in = list(self.db.ls(self._checkin_folder(event_id, dt)))
+            classes.append((event_id, signups, checked_in))
 
-            for user_id in self.db.ls(folder):
+        loaded = self._read_users(
+            {su["email"] for _, signups, _ in classes for su in signups}
+            | {name.split("!")[0] for _, _, names in classes for name in names}
+        )
+
+        res = []
+
+        for event_id, signups, checked_in in classes:
+            users = {}
+            for su in signups:
+                u = loaded[su["email"]]
+                pid = su["participant_id"]
+                key = f"{u.email()}!{pid}" if pid >= 0 else u.email()
+                users[key] = (u, pid, "signedup")
+
+            for user_id in checked_in:
                 key = user_id
                 if "!" in user_id:
                     user_id, pid = user_id.split("!")
@@ -358,7 +426,7 @@ class Handler:
                 else:
                     pid = -1
 
-                u = self.db["/users/" + user_id]
+                u = loaded[user_id]
                 users[key] = (u, pid, "checkedin")
                 if pid < 0 and f"{user_id}!-1" in users and key != f"{user_id}!-1":
                     del users[f"{user_id}!-1"]

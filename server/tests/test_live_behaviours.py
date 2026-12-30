@@ -301,6 +301,7 @@ def participants_handler(db, signups, checkins):
     for c in checkins:
         db[f"/checkins/2026-09-07/evt-1/{c}"] = "checkedin"
     h = Handler(db, "uat")
+    h._signed_ups_between = lambda s, e: {}  # an older ak-class-timetable
     h._signed_ups = lambda event_id: signups
     h._get_events = lambda s, e: [
         {"id": "evt-1", "start_dt": "2026-09-07T10:00:00+01:00", "end_dt": "2026-09-07T11:00:00+01:00"}
